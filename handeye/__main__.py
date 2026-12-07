@@ -1,0 +1,101 @@
+import argparse
+import logging
+import signal
+import sys
+
+from .settings import load_yaml
+
+
+def _stop_collection(signum, _frame):
+    raise KeyboardInterrupt(signal.Signals(signum).name)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Piper X 右腕 D405 与主视角 D435i 手眼标定")
+    parser.add_argument("--config", default="config/calibration.yaml", help="标定配置文件")
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (
+        ("probe", "列出指定相机的原生彩色流档位"),
+        ("preview", "采一张原分辨率图并检查标定板识别"),
+        ("check", "离线检查已配置点位之间的碰撞"),
+        ("collect", "低速走点并停车采集"),
+    ):
+        command = commands.add_parser(name, help=help_text)
+        command.add_argument("mode", choices=("wrist",) if name == "check" else ("wrist", "front"))
+        if name == "preview":
+            command.add_argument("image", help="保存为 PNG 的路径")
+    solver = commands.add_parser("solve", help="对某次采集离线求解并验证")
+    solver.add_argument("run", help="包含 session.json 的采集目录")
+    solver.add_argument("--wrist-run", help="主视角间接标定使用的已验收右腕采集目录")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        config = load_yaml(args.config)
+        if args.command == "probe":
+            from .camera import profiles
+
+            for width, height, fps in profiles(config["cameras"][args.mode]):
+                print(f"{width}x{height} @ {fps} fps")
+        elif args.command == "preview":
+            import time
+            from pathlib import Path
+
+            import cv2
+
+            from .board import Board, load_board
+            from .camera import ColorCamera
+
+            destination = Path(args.image)
+            if destination.suffix.lower() != ".png" or destination.exists():
+                raise ValueError("请指定一个尚不存在的 PNG 路径")
+            settings = config["capture"]
+            poll = settings["camera_poll_s"]
+            with ColorCamera(config["cameras"][args.mode]) as cam:
+                deadline = time.monotonic() + settings["warmup_s"]
+                while time.monotonic() < deadline:
+                    cam.discard()
+                    time.sleep(poll)
+                image, _ = cam.next(settings["frame_timeout_s"], lambda: None, poll)
+            if not cv2.imwrite(str(destination), image):
+                raise OSError(f"保存失败：{destination}")
+            board = Board(load_board(config["board"]))
+            _, _, count, area = board.detect(image)
+            print(f"{destination}：有效标记 {count}，图像覆盖率 {area:.1%}")
+        elif args.command == "check":
+            import numpy as np
+
+            from .geometry import Scene
+            from .settings import check_motion_settings, waypoints
+
+            check_motion_settings(config)
+            points = waypoints(config)
+            with Scene(config["scene"]) as scene:
+                name, start = points[0]
+                scene.check(start)
+                for name, target in points[1:]:
+                    if np.max(np.abs(target - start)) > config["arm"]["max_step_deg"]:
+                        raise ValueError(f"{name} 与上一点的关节差过大")
+                    scene.path(start, target)
+                    start = target
+            print(f"{len(points)} 个点及点间插值通过几何检查，实测起点将在采集前检查")
+        elif args.command == "collect":
+            from .acquire import collect
+
+            signal.signal(signal.SIGTERM, _stop_collection)
+            signal.signal(signal.SIGHUP, _stop_collection)
+            print(collect(config, args.mode))
+        else:
+            from .solve import solve
+
+            return 0 if solve(args.run, config["solver"], wrist_run=args.wrist_run) else 2
+    except KeyboardInterrupt:
+        logging.error("用户中止")
+        return 130
+    except (ImportError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+        logging.error("%s", exc)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
