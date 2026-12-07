@@ -36,9 +36,15 @@ scene:
   # 承载底座的台面可设置 supports_base: true。
   obstacles: []
 capture:
+  # 连续停稳多久才拍摄。自动和手动共用，单位为秒。
   settle_s: 1.0
   interval_s: 0.65
   frames_per_waypoint: 2
+  # 默认在配置点拍摄。段间比例按六关节角插值，从 0 到 1。
+  at_waypoints: true
+  between_waypoints: []
+  # 手动按 Enter 后，除停稳时间外允许等待静止的时间。
+  manual_timeout_s: 10.0
   front_frames: 12
   camera_poll_s: 0.02
   frame_timeout_s: 5.0

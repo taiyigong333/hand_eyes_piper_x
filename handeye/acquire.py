@@ -2,20 +2,26 @@ import fcntl
 import logging
 import os
 import time
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
 import cv2
+import numpy as np
 
-from .arm import RightArm, pose_matrix
+from .arm import RightArm, SettleTimeout, pose_matrix
 from .board import Board, load_board
 from .camera import ColorCamera
 from .geometry import Scene
-from .settings import check_capture_settings, check_motion_settings, waypoints
+from .settings import check_capture_settings, check_motion_settings, check_wrist_settings, wrist_route
 from .storage import write_json
 
 
-def collect(config, mode):
+class PoseChanged(RuntimeError):
+    pass
+
+
+def collect(config, mode, *, manual=False):
     settings = config["capture"]
     check_capture_settings(settings)
     if config["board"]["confirmed"] is not True:
@@ -23,6 +29,8 @@ def collect(config, mode):
     board_config = load_board(config["board"])
     board = Board(board_config)
     if mode == "front":
+        if manual:
+            raise ValueError("--manual 仅支持右腕 D405 采集")
         count = settings["front_frames"]
         if type(count) is not int or count < config["solver"]["min_front_frames"]:
             raise ValueError("front_frames 须至少等于 min_front_frames")
@@ -34,19 +42,35 @@ def collect(config, mode):
             write_json(run / "complete.json", {"frames": count})
             return run
 
-    check_motion_settings(config)
-    points = waypoints(config)
+    route = None
+    manual_timeout = settings.get("manual_timeout_s", 10.0)
+    if manual:
+        check_wrist_settings(config)
+        if not np.isfinite(manual_timeout) or manual_timeout <= 0:
+            raise ValueError("manual_timeout_s 须为有限正数")
+    else:
+        check_motion_settings(config)
+        route = wrist_route(config)
+    scene_context = (Scene(config["scene"]) if not manual or config["scene"]["reviewed"] is True
+                     else nullcontext())
     lock = Path("/tmp") / f"handeye-piperx-{config['arm']['channel']}.lock"
     with lock.open("a") as token:
         fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with Scene(config["scene"]) as scene, ColorCamera(config["cameras"]["wrist"]) as camera:
+        with scene_context as scene, ColorCamera(config["cameras"]["wrist"]) as camera:
             poll = config["arm"]["poll_s"]
             _warmup(camera, settings, poll)
-            with RightArm(config["arm"]) as arm:
-                arm.preflight(scene, points)
-                run = _start_run(config, camera, board_config, mode, points)
-                _capture_wrist(arm, scene, camera, board, points, run, config)
-                write_json(run / "complete.json", {"waypoints": len(points)})
+            with RightArm(config["arm"], read_only=manual) as arm:
+                if route is not None:
+                    arm.preflight(scene, route)
+                run = _start_run(config, camera, board_config, mode, route)
+                if manual:
+                    captured = _capture_manual(arm, scene, camera, board, run, config, manual_timeout)
+                    write_json(run / "complete.json", {"capture_points": captured})
+                else:
+                    captured = _capture_wrist(arm, scene, camera, board, route, run, config)
+                    write_json(run / "complete.json", {
+                        "waypoints": len(route), "capture_points": captured,
+                    })
                 return run
 
 
@@ -58,7 +82,7 @@ def _warmup(camera, settings, poll):
     camera.next(settings["frame_timeout_s"], lambda: None, poll)
 
 
-def _start_run(config, camera, board_config, mode, points=None):
+def _start_run(config, camera, board_config, mode, route=None):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     run = Path(config["capture"]["output_root"]) / f"{stamp}_{mode}"
     run.mkdir(parents=True)
@@ -66,11 +90,16 @@ def _start_run(config, camera, board_config, mode, points=None):
         "schema": 1, "mode": mode, "camera": camera.intrinsics, "board": board_config,
         "capture": config["capture"],
     }
-    if points is not None:
+    if mode == "wrist":
         record.update({
             "arm": config["arm"], "scene": config["scene"],
-            "waypoints_deg": [{"name": name, "joints_deg": q.tolist()} for name, q in points],
+            "capture_mode": "manual" if route is None else "auto",
         })
+    if route is not None:
+        record["waypoints_deg"] = [
+            {"name": stop.name, "joints_deg": stop.joints_deg.tolist(), "capture": stop.capture}
+            for stop in route
+        ]
     write_json(run / "session.json", record)
     logging.info("采集目录 %s", run)
     return run
@@ -106,33 +135,103 @@ def _capture_front(camera, board, run, config, poll):
     logging.info("D435i 静态标定板初检通过 %d/%d 帧", accepted, settings["front_frames"])
 
 
-def _capture_wrist(arm, scene, camera, board, points, run, config):
+def _wrist_frames(arm, camera, config, settled, ready_at, name, *, target=None, check=None):
     settings = config["capture"]
     poll = config["arm"]["poll_s"]
+
+    def guard():
+        feedback = arm.feedback()
+        if check is not None:
+            check(feedback[0])
+        if not arm.still(settled, feedback, target):
+            raise PoseChanged(f"{name} 拍摄时机械臂离开稳定范围")
+        return feedback
+
+    for _ in range(settings["frames_per_waypoint"]):
+        while time.monotonic() < ready_at:
+            guard()
+            time.sleep(poll)
+        image, timing = camera.next(settings["frame_timeout_s"], guard, poll)
+        joints, pose, _ = guard()
+        ready_at = time.monotonic() + settings["interval_s"]
+        yield ready_at, image, {
+            "camera_frame": timing, "joints_deg": joints.tolist(),
+            "T_base_flange": pose_matrix(pose).tolist(),
+        }
+        guard()
+
+
+def _capture_wrist(arm, scene, camera, board, route, run, config):
+    settings = config["capture"]
+    poses = []
     ready_at = 0.0
-    for index, (name, target) in enumerate(points, start=1):
-        logging.info("前往点位 %d/%d %s", index, len(points), name)
-        settled = arm.move_and_settle(scene, name, target, settings["settle_s"])
+    for index, stop in enumerate(route, start=1):
+        logging.info("前往点位 %d/%d %s", index, len(route), stop.name)
+        dwell = settings["settle_s"] if stop.capture else 0.0
+        settled = arm.move_and_settle(scene, stop.name, stop.joints_deg, dwell)
+        if not stop.capture:
+            continue
+        point_index = _point_index(poses, settled[0], config["arm"]["arrival_deg"])
         accepted = 0
-
-        def guard():
-            feedback = arm.feedback()
-            scene.check(feedback[0])
-            if not arm.still(settled, feedback, target):
-                raise RuntimeError(f"{name} 拍摄时机械臂离开稳定范围")
-            return feedback
-
-        for frame_index in range(1, settings["frames_per_waypoint"] + 1):
-            while time.monotonic() < ready_at:
-                guard()
-                time.sleep(poll)
-            image, timing = camera.next(settings["frame_timeout_s"], guard, poll)
-            joints, pose, _ = guard()
-            ready_at = time.monotonic() + settings["interval_s"]
+        samples = _wrist_frames(
+            arm, camera, config, settled, ready_at, stop.name, target=stop.joints_deg, check=scene.check,
+        )
+        for frame_index, (ready_at, image, details) in enumerate(samples, start=1):
             filename = f"{index:04d}_{frame_index:03d}.png"
             accepted += _save_frame(run, filename, image, board, config["solver"], {
-                "point_index": index, "point": name, "camera_frame": timing,
-                "joints_deg": joints.tolist(), "T_base_flange": pose_matrix(pose).tolist(),
+                **details, "point_index": point_index, "point": stop.name,
             })
-            guard()
-        logging.info("点位 %s 初检通过 %d/%d 帧", name, accepted, settings["frames_per_waypoint"])
+        logging.info("点位 %s 初检通过 %d/%d 帧", stop.name, accepted, settings["frames_per_waypoint"])
+    return len(poses)
+
+
+def _capture_manual(arm, scene, camera, board, run, config, timeout):
+    settings = config["capture"]
+    check = scene.check if scene is not None else None
+    poses = []
+    attempt = 0
+    ready_at = 0.0
+    print("用工位示教工具将右臂摆到目标位置。按 Enter 采集，输入 q 结束。", flush=True)
+    while True:
+        try:
+            action = input("Enter 拍摄 / q 结束 > ").strip().lower()
+        except EOFError:
+            break
+        if action == "q":
+            break
+        if action:
+            logging.warning("请输入 Enter 或 q")
+            continue
+        try:
+            settled = arm.wait_stable(settings["settle_s"], timeout)
+            if scene is not None:
+                scene.verify_pose(settled[0], settled[1])
+            frames = []
+            for ready_at, image, details in _wrist_frames(
+                arm, camera, config, settled, ready_at, "手动位姿", check=check,
+            ):
+                frames.append((image, details))
+        except (SettleTimeout, PoseChanged) as exc:
+            logging.warning("%s，请停止移动后重试", exc)
+            continue
+
+        idx = _point_index(poses, settled[0], config["arm"]["arrival_deg"])
+        attempt += 1
+        accepted = 0
+        for frame_index, (image, details) in enumerate(frames, start=1):
+            filename = f"{attempt:04d}_{frame_index:03d}.png"
+            accepted += _save_frame(run, filename, image, board, config["solver"], {
+                **details, "point_index": idx, "point": f"manual_{idx:04d}",
+            })
+        logging.info("手动点 %d 初检通过 %d/%d 帧，已记录 %d 个不同姿态",
+                     idx, accepted, len(frames), len(poses))
+    return len(poses)
+
+
+def _point_index(poses, joints, tolerance):
+    # 同一姿态的多次采集沿用点号，避免训练和留出组分别使用几何上相同的视图。
+    for index, previous in enumerate(poses, start=1):
+        if np.max(np.abs(joints - previous)) <= tolerance:
+            return index
+    poses.append(joints.copy())
+    return len(poses)

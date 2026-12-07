@@ -18,16 +18,20 @@ def main():
         ("probe", "列出指定相机的原生彩色流档位"),
         ("preview", "采一张原分辨率图并检查标定板识别"),
         ("check", "离线检查已配置点位之间的碰撞"),
-        ("collect", "低速走点并停车采集"),
+        ("collect", "自动停车、手动触发或静态采集"),
     ):
         command = commands.add_parser(name, help=help_text)
         command.add_argument("mode", choices=("wrist",) if name == "check" else ("wrist", "front"))
         if name == "preview":
             command.add_argument("image", help="保存为 PNG 的路径")
+        elif name == "collect":
+            command.add_argument("--manual", action="store_true", help="右腕由操作者摆位，回车拍摄")
     solver = commands.add_parser("solve", help="对某次采集离线求解并验证")
     solver.add_argument("run", help="包含 session.json 的采集目录")
     solver.add_argument("--wrist-run", help="主视角间接标定使用的已验收右腕采集目录")
     args = parser.parse_args()
+    if args.command == "collect" and args.manual and args.mode != "wrist":
+        parser.error("--manual 仅支持右腕 D405 采集")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         config = load_yaml(args.config)
@@ -65,25 +69,29 @@ def main():
             import numpy as np
 
             from .geometry import Scene
-            from .settings import check_motion_settings, waypoints
+            from .settings import check_motion_settings, wrist_route
 
             check_motion_settings(config)
-            points = waypoints(config)
+            route = wrist_route(config)
             with Scene(config["scene"]) as scene:
-                name, start = points[0]
+                start = route[0].joints_deg
                 scene.check(start)
-                for name, target in points[1:]:
+                for stop in route[1:]:
+                    target = stop.joints_deg
                     if np.max(np.abs(target - start)) > config["arm"]["max_step_deg"]:
-                        raise ValueError(f"{name} 与上一点的关节差过大")
+                        raise ValueError(f"{stop.name} 与上一处停点的关节差过大")
                     scene.path(start, target)
                     start = target
-            print(f"{len(points)} 个点及点间插值通过几何检查，实测起点将在采集前检查")
+            for index, stop in enumerate(route, start=1):
+                action = "停稳拍摄" if stop.capture else "到位后继续"
+                print(f"{index:02d}  {stop.name}  {action}")
+            print(f"{len(route)} 个运动目标通过几何检查，实测起点将在采集前检查")
         elif args.command == "collect":
             from .acquire import collect
 
             signal.signal(signal.SIGTERM, _stop_collection)
             signal.signal(signal.SIGHUP, _stop_collection)
-            print(collect(config, args.mode))
+            print(collect(config, args.mode, manual=args.manual))
         else:
             from .solve import solve
 
