@@ -1,0 +1,87 @@
+# 序列号是 RealSense 设备序列号。禁止自动替换为同型号的其他设备。
+cameras:
+  wrist: {serial: '419122270341', model: D405, width: 1280, height: 720, fps: 15}
+  front: {serial: '263022073726', model: D435i, width: 1920, height: 1080, fps: 15}
+arm:
+  channel: can1
+  firmware_profile: v189
+  bitrate: 1000000
+  # 自动走点使用的速度百分比上限，取值 1–100。
+  speed_percent: 20
+  # 仅供可选的 check wrist 离线命令使用。
+  max_step_deg: 20
+  # 与工位 Piper X URDF 对照，现场可进一步缩小。
+  limits_deg: [[-150, 150], [0, 180], [-170, 0], [-89, 89], [-89, 89], [-120, 120]]
+  arrival_deg: 0.25
+  stationary_deg: 0.08
+  flange_drift_mm: 0.4
+  flange_drift_deg: 0.15
+  feedback_timeout_s: 0.35
+  # 自动走点启动时，退出示教并确认 CAN 关节控制的总时限。
+  mode_switch_timeout_s: 3.0
+  # 单段到位时限下限。速度低于基准时，按基准速度与设定速度之比延长。
+  motion_timeout_s: 25
+  motion_timeout_reference_speed_percent: 5
+  pause_timeout_s: 15.0
+  hold_arrival_deg: 0.5
+  poll_s: 0.02
+scene:
+  # 供 check wrist 离线检查使用。手动摆位时可通过 reviewed 启用模型检查。
+  reviewed: false
+  urdf: /home/cv/pika_ros/install/agx_arm_description/share/agx_arm_description/agx_arm_urdf/piper_x/urdf/piper_x_with_gripper_description.urdf
+  flange_joint: flange_joint
+  margin_m: 0.012
+  # 官方网格在底座/连杆 2 附近的正常间隙约 3 mm。
+  self_margin_m: 0.002
+  sample_step_deg: 0.5
+  model_pose_tolerance_mm: 12
+  model_pose_tolerance_deg: 5
+  # 可选。相对 flange 的轴对齐包络，包含整个夹爪开合范围、腕部相机与支架。
+  # 每项填写 center_m 和 size_m。
+  tool_boxes: []
+  # 可选。相对右臂基座。量测台面、相机/支架、固定板及其他臂的占用空间。
+  # 承载底座的台面可设置 supports_base: true。
+  obstacles: []
+capture:
+  # 连续停稳多久才拍摄。自动和手动共用，单位为秒。
+  settle_s: 5
+  # 自动走点时累计运动多少秒触发一次停车拍摄。
+  interval_s: 1
+  # 一次停车拍多张、手动连拍和主视角静态采集的帧间隔。
+  frame_interval_s: 0.65
+  frames_per_waypoint: 1
+  # 手动腕部采集按不同姿态计数。
+  wrist_target_views: 30
+  # 自动腕部采集按通过初检的照片张数计数，拍不够时从首点重新开始。
+  wrist_target_frames: 50
+  # 手动按 Enter 后，除停稳时间外允许等待静止的时间。
+  manual_timeout_s: 10.0
+  front_frames: 50
+  camera_poll_s: 0.02
+  frame_timeout_s: 5.0
+  warmup_s: 2.0
+  output_root: runs
+solver:
+  selection_frames: 30
+  min_views: 12
+  min_front_frames: 8
+  held_out_every: 5
+  min_markers: 6
+  min_image_hull_fraction: 0.01
+  max_pnp_rmse_px: 1.8
+  max_held_out_rmse_px: 2.0
+  min_rotation_second_axis_deg: 6.0
+  min_translation_span_m: 0.04
+  robust_loss_px: 1.0
+  # 默认使用本机同一序列号、同一分辨率的出厂内参。
+  refine_intrinsics: false
+board:
+  # 旧仓库的 interleaved_checker 默认尺寸。量测纸面尺寸并核对 ID 后才能采集。
+  confirmed: true
+  columns: 20
+  rows: 15
+  marker_length_m: 0.015
+  cell_length_m: 0.019
+  dictionary: DICT_6X6_250
+  id_map: config/boards/aruco_id_map.json
+waypoints: config/local/routes/wrist.yaml
