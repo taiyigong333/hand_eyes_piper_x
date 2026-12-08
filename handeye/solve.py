@@ -270,16 +270,23 @@ def _fit_static_board(views, k, dist, loss):
     return pose
 
 
-def _solve_front(run, session, options, wrist_run):
+def load_wrist_reference(wrist_run, board):
+    # 打开 D435i 前先检查参考数据，避免采完后才发现无法联合求解。
+    wrist_run = Path(wrist_run)
     wrist_session = read_json(wrist_run / "session.json")
     wrist_result = read_json(wrist_run / "result.json")
     if (wrist_session["mode"] != "wrist" or wrist_result["mode"] != "wrist"
             or wrist_result["accepted"] is not True):
         raise ValueError("引用数据须为已通过留出点验收的 D405 标定结果")
     for key in ("columns", "rows", "dictionary", "cell_length_m", "marker_length_m", "mapping"):
-        if wrist_session["board"][key] != session["board"][key]:
+        if wrist_session["board"][key] != board[key]:
             raise ValueError(f"D405 和 D435i 的标定板几何不一致：{key}")
     base_board = _rigid_matrix(wrist_result["transforms"]["T_base_board"])
+    return wrist_session, wrist_result, base_board
+
+
+def _solve_front(run, session, options, wrist_run):
+    wrist_session, wrist_result, base_board = load_wrist_reference(wrist_run, session["board"])
     camera = session["camera"]
     k, dist = np.asarray(camera["matrix"], dtype=float), np.asarray(camera["distortion"], dtype=float)
     views, rejected = _load_views(run, session, options, k, dist)
