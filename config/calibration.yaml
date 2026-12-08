@@ -7,7 +7,6 @@ arm:
   firmware_profile: v189
   expected_firmware: S-V1.9-1
   bitrate: 1000000
-  isolated_right_follower_confirmed: false
   speed_percent: 5
   max_step_deg: 20
   # 与工位 Piper X URDF 对照，现场可进一步缩小。

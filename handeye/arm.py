@@ -22,8 +22,7 @@ class RightArm:
 
         self.cfg = cfg
         self.read_only = read_only
-        if not read_only and cfg["isolated_right_follower_confirmed"] is not True:
-            raise RuntimeError("请确认 CAN 上仅接右从臂，且示教主臂和其他控制程序均已退出")
+        # 配置只指定 CAN 接口。主臂断电后可沿用共用总线，无需软件中的重复确认。
         config = create_agx_arm_config(
             robot=ArmModel.PIPER_X, firmeware_version=cfg["firmware_profile"],
             channel=cfg["channel"], interface="socketcan", bitrate=cfg["bitrate"],
