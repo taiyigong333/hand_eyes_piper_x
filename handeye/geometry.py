@@ -16,14 +16,12 @@ def _box(spec):
 
 
 class Scene:
-    def __init__(self, config, *, reviewed=True):
-        if reviewed and config["reviewed"] is not True:
-            raise ValueError("请先现场量测并确认 scene.reviewed")
+    def __init__(self, config):
         self.cfg = config
-        self.obstacles = [(*_box(spec), spec.get("supports_base") is True) for spec in config["obstacles"]]
-        self.tools = [_box(spec) for spec in config["tool_boxes"]]
-        if reviewed and (not self.obstacles or not self.tools):
-            raise ValueError("须配置工具包络及工位障碍物")
+        # 未建模的工位物体由现场观察，机械臂模型仍用于自碰撞检查。
+        self.obstacles = [(*_box(spec), spec.get("supports_base") is True)
+                          for spec in config.get("obstacles", [])]
+        self.tools = [_box(spec) for spec in config.get("tool_boxes", [])]
 
     def __enter__(self):
         import pybullet as bullet

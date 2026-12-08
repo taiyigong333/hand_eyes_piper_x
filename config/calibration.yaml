@@ -21,6 +21,7 @@ arm:
   pause_timeout_s: 3.0
   poll_s: 0.02
 scene:
+  # 手动摆位时可启用模型检查。自动走点始终检查机械臂模型及已配置的碰撞盒。
   reviewed: false
   urdf: /home/cv/pika_ros/install/agx_arm_description/share/agx_arm_description/agx_arm_urdf/piper_x/urdf/piper_x_with_gripper_description.urdf
   flange_joint: flange_joint
@@ -30,10 +31,10 @@ scene:
   sample_step_deg: 0.5
   model_pose_tolerance_mm: 12
   model_pose_tolerance_deg: 5
-  # 相对 flange 的轴对齐包络，包含整个夹爪开合范围、腕部相机与支架。
+  # 可选。相对 flange 的轴对齐包络，包含整个夹爪开合范围、腕部相机与支架。
   # 每项填写 center_m 和 size_m。
   tool_boxes: []
-  # 相对右臂基座。量测台面、相机/支架、固定板及其他臂的占用空间。
+  # 可选。相对右臂基座。量测台面、相机/支架、固定板及其他臂的占用空间。
   # 承载底座的台面可设置 supports_base: true。
   obstacles: []
 capture:
