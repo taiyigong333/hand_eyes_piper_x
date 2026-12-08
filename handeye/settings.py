@@ -1,3 +1,4 @@
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,22 +28,26 @@ def joint_limits(arm):
     return limits
 
 
-def _fractions(values, key):
-    if not isinstance(values, list) or any(
-        type(value) not in (int, float) or not 0 < value < 1 for value in values
-    ) or len(set(values)) != len(values):
-        raise ValueError(f"{key} 须为 0 与 1 之间的不重复数字列表")
-    return sorted(values)
+def waypoint_path(cfg):
+    path = Path(cfg["waypoints"])
+    if path == Path("config/waypoints.yaml") and not path.exists():
+        return Path("config/local/routes/wrist.yaml")
+    return path
 
 
-def wrist_route(cfg):
-    entries = load_yaml(cfg["waypoints"])["wrist"]
+def wrist_route(cfg, *, entries=None):
+    if entries is None:
+        path = waypoint_path(cfg)
+        if not path.is_file():
+            raise ValueError(f"找不到点位文件 {path}，可用 record-waypoint 保存当前点位")
+        entries = load_yaml(path)["wrist"]
     limits = joint_limits(cfg["arm"])
     if not isinstance(entries, list) or not entries:
         raise ValueError("右腕采集尚未配置点位")
     settings = cfg["capture"]
-    default_fractions = _fractions(settings.get("between_waypoints", []), "between_waypoints")
-    default_capture = settings.get("at_waypoints", True)
+    if settings.get("between_waypoints") or any("capture_from_previous" in entry for entry in entries):
+        logging.warning("旧版段间比例已停用，自动拍摄间隔请填写 capture.interval_s（秒）")
+    default_capture = settings.get("at_waypoints", False)
     if type(default_capture) is not bool:
         raise ValueError("at_waypoints 须为 true 或 false")
     anchors, route = {}, []
@@ -61,32 +66,22 @@ def wrist_route(cfg):
         take_photo = entry.get("capture", default_capture)
         if type(take_photo) is not bool:
             raise ValueError(f"{name} 的 capture 须为 true 或 false")
-        fractions = _fractions(entry["capture_from_previous"], f"{name}.capture_from_previous") \
-            if "capture_from_previous" in entry else default_fractions
-        if anchors:
-            previous_name = next(reversed(anchors))
-            previous = anchors[previous_name]
-            for fraction in fractions:
-                position = previous + (angles - previous) * fraction
-                route.append(RouteStop(f"{previous_name} → {name} [{fraction}]", position, True))
-        elif entry.get("capture_from_previous"):
-            raise ValueError("第一个点没有上一规划点，无法设置 capture_from_previous")
         anchors[name] = angles
         route.append(RouteStop(name, angles, take_photo))
-    if not any(stop.capture for stop in route):
-        raise ValueError("自动路线至少需要一个拍摄停点")
-    for first, second in zip(route, route[1:]):
-        if np.max(np.abs(first.joints_deg - second.joints_deg)) <= tolerance:
-            raise ValueError(f"停点过近：{first.name} 与 {second.name}")
     return route
+
+
+def frame_interval(capture):
+    return capture["frame_interval_s"] if "frame_interval_s" in capture else capture["interval_s"]
 
 
 def check_capture_settings(capture):
     for key in ("frame_timeout_s", "warmup_s", "camera_poll_s"):
         if not np.isfinite(capture[key]) or capture[key] <= 0:
             raise ValueError(f"{key} 必须是有限正数")
-    if not np.isfinite(capture["interval_s"]) or capture["interval_s"] < 0:
-        raise ValueError("interval_s 必须为有限非负数")
+    gap = frame_interval(capture)
+    if not np.isfinite(gap) or gap < 0:
+        raise ValueError("frame_interval_s 必须为有限非负数")
 
 
 def check_wrist_settings(cfg):
@@ -110,6 +105,12 @@ def check_wrist_settings(cfg):
 def check_motion_settings(cfg):
     arm, scene = cfg["arm"], cfg["scene"]
     check_wrist_settings(cfg)
+    interval = cfg["capture"]["interval_s"]
+    pause_timeout = arm.get("pause_timeout_s", 3.0)
+    if not np.isfinite(interval) or interval <= 0:
+        raise ValueError("自动拍摄的 interval_s 必须为有限正数")
+    if not np.isfinite(pause_timeout) or pause_timeout <= 0:
+        raise ValueError("pause_timeout_s 必须为有限正数")
     for section, keys in (
         (arm, ("max_step_deg", "motion_timeout_s")),
         (scene, ("margin_m", "self_margin_m", "sample_step_deg",

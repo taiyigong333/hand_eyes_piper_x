@@ -6,7 +6,10 @@ import numpy as np
 
 
 def load_board(config):
-    with Path(config["id_map"]).open(encoding="utf-8") as stream:
+    path = Path(config["id_map"])
+    if path == Path("config/board_id_map.json") and not path.exists():
+        path = Path("config/boards/aruco_id_map.json")
+    with path.open(encoding="utf-8") as stream:
         mapping = json.load(stream)
     return {**config, "mapping": mapping}
 

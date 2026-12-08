@@ -21,7 +21,24 @@ cd /home/cv/gcj/new/projectt/hand_eye
 .venv/bin/python -m handeye probe front
 ```
 
-在 `config/local/` 下复制 `calibration.yaml`。如果使用自动采集，再复制 `waypoints.yaml`，将本地配置中的 `waypoints` 指向 `config/local/waypoints.yaml`。命令从项目根目录运行，配置中的相对路径以项目根目录为准。
+配置目录按用途划分。工位参数和实际路线放在 `config/local/`，该目录不随 Git 提交。
+
+```text
+config/
+├── calibration.yaml             # 相机、机械臂、采集和求解的默认参数
+├── boards/aruco_id_map.json      # 标定板编号
+├── routes/example.yaml          # 路线点位格式
+└── local/
+    ├── calibration.yaml         # 工位参数副本
+    └── routes/wrist.yaml         # 默认实际路线，由示教命令生成
+```
+
+```bash
+mkdir -p config/local
+cp -n config/calibration.yaml config/local/calibration.yaml
+```
+
+命令从项目根目录运行，配置中的相对路径以项目根目录为准。
 
 将板牢固固定在工位上，使 D405 在拍摄位置能看到板，D435i 能看到同一板的印刷面。两路采集之间保持板和 D435i 固定。核对板规格后设置 `board.confirmed: true`，用预览检查清晰度。建议 D405 采 20–30 个不同视角，至少 12 个有效点。让法兰绕至少两个轴改变角度，并改变板距和板在画面中的位置。
 
@@ -29,20 +46,34 @@ cd /home/cv/gcj/new/projectt/hand_eye
 
 1. 按实际接线填写右从臂 CAN 接口，隔离该臂，退出主臂联动和其他控制节点。使用原厂工具使能右从臂，并确认六轴固件碰撞保护均开启，再设置 `isolated_right_follower_confirmed: true`。操作者须能触及物理急停。
 2. 配置障碍盒与工具包络。障碍盒以右臂基座为参考，包住台面、支架、相邻设备与固定板。工具盒以法兰为参考，包住夹爪、相机及支架。盒体用米填写 `center_m: [x, y, z]` 与 `size_m: [x, y, z]`。承载底座的台面可设置 `supports_base: true`。核对模型、安全距离和实物后设置 `scene.reviewed: true`。
-3. 用现场示教取得六个关节角，按经过顺序填入 `waypoints.yaml`。每项的格式为 `{name: view_01, joints_deg: [J1, J2, J3, J4, J5, J6]}`，角度用度填写。相邻运动目标默认每轴最多相差 20°，采集前也会检查从实测起点到第一点的路径。
+3. 按经过顺序示教并保存点位，或按 `config/routes/example.yaml` 的格式手填六个关节角。相邻运动目标默认每轴最多相差 20°，采集前也会检查从实测起点到第一点的路径。
 
-在 `calibration.yaml` 中设置拍摄策略。下面的配置让每段在关节角行程的 25%、50%、75% 处分别停车拍摄。端点仍依次到达。
+### 示教保存点位
+
+用工位示教工具把右臂摆到目标姿态，停稳后执行一条命令。每执行一次，程序通过 pyAgxArm 读当前关节角，并按顺序追加到独立路线 YAML。此步骤无需相机或标定板。
+
+```bash
+.venv/bin/python -m handeye --config config/local/calibration.yaml record-waypoint view_01
+# 摆到下一个目标姿态后再执行
+.venv/bin/python -m handeye --config config/local/calibration.yaml record-waypoint view_02
+```
+
+默认写到 `waypoints` 指定的文件，文件不存在时会创建。要另存一条路线，可为录点命令加 `--output config/local/routes/bench_b.yaml`，再把本地参数中的 `waypoints` 指向该文件。加 `--capture` 可标记该端点也拍照。重复名称会被拒绝，已有点位可直接在路线 YAML 中修改。录点只确认当前姿态稳定，完整运动路线在自动采集前预检。
+
+### 定时停车拍摄
+
+在 `calibration.yaml` 中用秒设置自动拍摄间隔。下面的例子每累计运动 3 秒触发一次暂停，确认连续停稳 0.8 秒后拍摄，再继续前往当前目标点。跨过路线点时继续累计运动时间，停稳和拍照期间不计时。
 
 ```yaml
 capture:
   at_waypoints: false
-  between_waypoints: [0.25, 0.5, 0.75]
+  interval_s: 3.0
   settle_s: 0.8
-  interval_s: 0.65
+  frame_interval_s: 0.65
   frames_per_waypoint: 2
 ```
 
-保留配置中的其他字段。比例在六个关节角之间线性插值。将 `at_waypoints` 设为 `true` 可同时拍端点。单个点可用 `capture: true` 或 `capture: false` 覆盖端点设置。给某个点添加 `capture_from_previous: [0.5]` 可单独指定进入该点的那段只在中点拍摄，填写 `[]` 可跳过那段的段间采集。默认仅拍端点，每次拍摄前连续停稳 1 秒。间隔或取帧等待会延长实际停留。
+保留配置中的其他字段。默认停稳时间为 1 秒。若还想在端点拍摄，将 `at_waypoints` 设为 `true`，或给单个点设置 `capture: true`。端点拍摄后也会重新计时。如果整条路线的运动时间短于间隔，默认会采到 0 个点。旧版配置中的 `between_waypoints` 和 `capture_from_previous` 可删除。旧配置里的 `interval_s` 现在表示自动行进的暂停间隔，原来的连拍间隔可填到 `frame_interval_s`。
 
 ```bash
 mkdir -p runs
@@ -51,7 +82,7 @@ mkdir -p runs
 .venv/bin/python -m handeye --config config/local/calibration.yaml collect wrist
 ```
 
-`check wrist` 会列出每个运动目标及是否拍摄。自动模式默认速度 5%，预检官方模型、现场障碍和工具盒的几何间距，执行时监测关节反馈和固件碰撞。异常时停止发送目标并尝试电子急停。
+`check wrist` 会列出运动目标、额外拍照的端点和设定的时间间隔。自动模式默认速度 5%，预检官方模型、现场障碍和工具盒的几何间距，执行时监测关节反馈和固件碰撞。暂停后若无法确认停稳、拍摄期间发生位移或继续后超时，程序会退出并尝试电子急停。
 
 ## 右腕手动采集
 
@@ -61,7 +92,7 @@ mkdir -p runs
 .venv/bin/python -m handeye --config config/local/calibration.yaml collect wrist --manual
 ```
 
-摆好一个姿态后按 **Enter**。程序按 `settle_s` 确认连续停稳，再按 `frames_per_waypoint` 和 `interval_s` 拍摄。若拍摄过程中移动，停稳后按 **Enter** 重试。相同位置的重拍归入同一个标定点。拍够后输入 **q** 并回车结束。手动模式无需预设点位；若已配置并确认碰撞场景，程序也会检查拍摄位置的几何间距。
+摆好一个姿态后按 **Enter**。程序按 `settle_s` 确认连续停稳，再按 `frames_per_waypoint` 和 `frame_interval_s` 拍摄。若拍摄过程中移动，停稳后按 **Enter** 重试。相同位置的重拍归入同一个标定点。拍够后输入 **q** 并回车结束。手动模式无需预设点位；若已配置并确认碰撞场景，程序也会检查拍摄位置的几何间距。
 
 ## 求解右腕与采集主视角
 
@@ -80,7 +111,7 @@ D435i 静态采集时，板须仍处于 D405 那轮采集的位置和朝向。�
 
 D435i 阶段只操作相机，默认按间隔采 12 帧。程序将 D405 求得的 `T_base_board` 与 D435i 识别出的 `T_cam_front_board` 组合，得出 `T_base_cam_front`。如果移动了板，须在新位置重新采集匹配的两路数据。D435i 单一静态板姿态沿用出厂内参，留出帧用于检测图像拟合稳定性。实际基座外参会继承 D405 的误差，可用第二个固定板位置独立重做一组并比较两次外参。
 
-- `capture.interval_s` 是相邻实拍的最小间隔，`frames_per_waypoint` 是每处采集姿态的拍摄张数。采集失败时已完整写入的图像和位姿仍可用于诊断和离线求解。
+- `capture.frame_interval_s` 是相邻实拍的最小间隔，适用于一次停稳后的连拍和 D435i 静态采集。`frames_per_waypoint` 是右腕每处采集姿态的拍摄张数。采集失败时已完整写入的图像和位姿仍可用于诊断和离线求解。
 - 离线使用亚像素角点、板面 PnP、候选手眼初始化、带鲁棒损失的联合重投影优化。每点选一张 PnP 残差最低的图用于估计。默认用出厂内参。若板覆盖足够，可单独试验 `solver.refine_intrinsics` 并比较留出点表现。
 - `result.json` 包含留出点与训练点的像素误差、空间闭环误差及相机参数。留出点最差 RMSE 高于阈值时，报告 `accepted: false` 且退出码为 2。实际抓取精度应在工作距离用独立已知点测量。
 

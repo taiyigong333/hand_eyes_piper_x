@@ -1,5 +1,4 @@
 # 每个点填写 name 和 joints_deg（J1→J6）；按列表顺序经过。
-# 可加 capture: false 跳过这个点拍摄。
-# 从上一点到这里的段间拍摄比例可用 capture_from_previous 覆盖。
+# 可加 capture: true 在此端点额外拍摄。途中按 calibration.yaml 的 interval_s 停拍。
 # 量测现场点位后再启用。手动拍摄无需配置此文件。
 wrist: []

@@ -1,8 +1,9 @@
 import fcntl
+import hashlib
 import logging
 import os
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -13,12 +14,60 @@ from .arm import RightArm, SettleTimeout, pose_matrix
 from .board import Board, load_board
 from .camera import ColorCamera
 from .geometry import Scene
-from .settings import check_capture_settings, check_motion_settings, check_wrist_settings, wrist_route
-from .storage import write_json
+from .settings import (
+    check_capture_settings, check_motion_settings, check_wrist_settings, frame_interval, load_yaml,
+    waypoint_path, wrist_route,
+)
+from .storage import write_json, write_yaml
 
 
 class PoseChanged(RuntimeError):
     pass
+
+
+@contextmanager
+def _arm_lock(config):
+    lock = Path("/tmp") / f"handeye-piperx-{config['arm']['channel']}.lock"
+    with lock.open("a") as token:
+        fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _manual_timeout(settings):
+    timeout = settings.get("manual_timeout_s", 10.0)
+    if not np.isfinite(timeout) or timeout <= 0:
+        raise ValueError("manual_timeout_s 须为有限正数")
+    return timeout
+
+
+def record_waypoint(config, name, *, output=None, capture=False):
+    check_wrist_settings(config)
+    if not name.strip():
+        raise ValueError("点位名不能为空")
+    path = Path(output) if output is not None else waypoint_path(config)
+    if path.suffix.lower() not in (".yaml", ".yml"):
+        raise ValueError("点位文件须使用 .yaml 或 .yml 后缀")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    route_key = hashlib.sha256(os.fsencode(path.resolve())).hexdigest()
+    lock = Path("/tmp") / f"handeye-route-{route_key}.lock"
+    with _arm_lock(config), lock.open("a") as token:
+        fcntl.flock(token, fcntl.LOCK_EX)
+        route_file = load_yaml(path) if path.exists() else {"wrist": []}
+        entries = route_file.get("wrist")
+        if not isinstance(entries, list):
+            raise ValueError(f"{path} 须是包含 wrist 点位列表的独立配置")
+        if any(entry["name"] == name for entry in entries):
+            raise ValueError(f"{path} 已有名为 {name} 的点位")
+        settings = config["capture"]
+        with RightArm(config["arm"], read_only=True) as arm:
+            joints, _, _ = arm.wait_stable(settings["settle_s"], _manual_timeout(settings), name=name)
+        entry = {"name": name, "joints_deg": np.round(joints, 4).tolist()}
+        if capture:
+            entry["capture"] = True
+        updated = [*entries, entry]
+        wrist_route(config, entries=updated)
+        write_yaml(path, {**route_file, "wrist": updated})
+    return path, entry["joints_deg"]
 
 
 def collect(config, mode, *, manual=False):
@@ -43,19 +92,15 @@ def collect(config, mode, *, manual=False):
             return run
 
     route = None
-    manual_timeout = settings.get("manual_timeout_s", 10.0)
     if manual:
         check_wrist_settings(config)
-        if not np.isfinite(manual_timeout) or manual_timeout <= 0:
-            raise ValueError("manual_timeout_s 须为有限正数")
+        manual_timeout = _manual_timeout(settings)
     else:
         check_motion_settings(config)
         route = wrist_route(config)
     scene_context = (Scene(config["scene"]) if not manual or config["scene"]["reviewed"] is True
                      else nullcontext())
-    lock = Path("/tmp") / f"handeye-piperx-{config['arm']['channel']}.lock"
-    with lock.open("a") as token:
-        fcntl.flock(token, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _arm_lock(config):
         with scene_context as scene, ColorCamera(config["cameras"]["wrist"]) as camera:
             poll = config["arm"]["poll_s"]
             _warmup(camera, settings, poll)
@@ -128,7 +173,7 @@ def _capture_front(camera, board, run, config, poll):
     for index in range(1, settings["front_frames"] + 1):
         time.sleep(max(0.0, ready_at - time.monotonic()))
         image, timing = camera.next(settings["frame_timeout_s"], lambda: None, poll)
-        ready_at = time.monotonic() + settings["interval_s"]
+        ready_at = time.monotonic() + frame_interval(settings)
         accepted += _save_frame(run, f"{index:04d}_001.png", image, board, config["solver"], {
             "point_index": index, "camera_frame": timing,
         })
@@ -153,7 +198,7 @@ def _wrist_frames(arm, camera, config, settled, ready_at, name, *, target=None, 
             time.sleep(poll)
         image, timing = camera.next(settings["frame_timeout_s"], guard, poll)
         joints, pose, _ = guard()
-        ready_at = time.monotonic() + settings["interval_s"]
+        ready_at = time.monotonic() + frame_interval(settings)
         yield ready_at, image, {
             "camera_frame": timing, "joints_deg": joints.tolist(),
             "T_base_flange": pose_matrix(pose).tolist(),
@@ -165,23 +210,32 @@ def _capture_wrist(arm, scene, camera, board, route, run, config):
     settings = config["capture"]
     poses = []
     ready_at = 0.0
-    for index, stop in enumerate(route, start=1):
-        logging.info("前往点位 %d/%d %s", index, len(route), stop.name)
-        dwell = settings["settle_s"] if stop.capture else 0.0
-        settled = arm.move_and_settle(scene, stop.name, stop.joints_deg, dwell)
-        if not stop.capture:
-            continue
+    capture_index = 0
+
+    def on_capture(name, settled, target, trigger):
+        nonlocal ready_at, capture_index
+        capture_index += 1
         point_index = _point_index(poses, settled[0], config["arm"]["arrival_deg"])
         accepted = 0
         samples = _wrist_frames(
-            arm, camera, config, settled, ready_at, stop.name, target=stop.joints_deg, check=scene.check,
+            arm, camera, config, settled, ready_at, name, target=target, check=scene.check,
         )
         for frame_index, (ready_at, image, details) in enumerate(samples, start=1):
-            filename = f"{index:04d}_{frame_index:03d}.png"
+            filename = f"{capture_index:04d}_{frame_index:03d}.png"
             accepted += _save_frame(run, filename, image, board, config["solver"], {
-                **details, "point_index": point_index, "point": stop.name,
+                **details, "point_index": point_index, "point": name, "capture_trigger": trigger,
             })
-        logging.info("点位 %s 初检通过 %d/%d 帧", stop.name, accepted, settings["frames_per_waypoint"])
+        logging.info("前往 %s 的第 %d 次采集初检通过 %d/%d 帧", name, capture_index, accepted,
+                     settings["frames_per_waypoint"])
+
+    interval = settings["interval_s"]
+    remaining = interval
+    for index, stop in enumerate(route, start=1):
+        logging.info("前往点位 %d/%d %s", index, len(route), stop.name)
+        remaining = arm.move_timed(scene, stop, remaining=remaining, interval=interval,
+                                   settle_s=settings["settle_s"], on_capture=on_capture)
+    if not poses:
+        logging.warning("路线完成时尚未达到拍摄间隔 %.2f 秒，采集到 0 个点", interval)
     return len(poses)
 
 

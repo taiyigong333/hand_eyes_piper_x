@@ -26,6 +26,10 @@ def main():
             command.add_argument("image", help="保存为 PNG 的路径")
         elif name == "collect":
             command.add_argument("--manual", action="store_true", help="右腕由操作者摆位，回车拍摄")
+    recorder = commands.add_parser("record-waypoint", help="读取右臂当前稳定位姿，追加到独立点位 YAML")
+    recorder.add_argument("name", help="新点位名称")
+    recorder.add_argument("--output", help="指定一个点位 YAML，默认使用配置中的 waypoints 路径")
+    recorder.add_argument("--capture", action="store_true", help="自动经过该端点时额外停车拍摄")
     solver = commands.add_parser("solve", help="对某次采集离线求解并验证")
     solver.add_argument("run", help="包含 session.json 的采集目录")
     solver.add_argument("--wrist-run", help="主视角间接标定使用的已验收右腕采集目录")
@@ -83,15 +87,21 @@ def main():
                     scene.path(start, target)
                     start = target
             for index, stop in enumerate(route, start=1):
-                action = "停稳拍摄" if stop.capture else "到位后继续"
+                action = "端点额外拍摄" if stop.capture else "路线端点"
                 print(f"{index:02d}  {stop.name}  {action}")
             print(f"{len(route)} 个运动目标通过几何检查，实测起点将在采集前检查")
+            print(f"自动采集每累计运动 {config['capture']['interval_s']:g} 秒触发一次停车拍摄")
         elif args.command == "collect":
             from .acquire import collect
 
             signal.signal(signal.SIGTERM, _stop_collection)
             signal.signal(signal.SIGHUP, _stop_collection)
             print(collect(config, args.mode, manual=args.manual))
+        elif args.command == "record-waypoint":
+            from .acquire import record_waypoint
+
+            path, joints = record_waypoint(config, args.name, output=args.output, capture=args.capture)
+            print(f"已保存 {args.name} 到 {path}，J1–J6（度）{joints}")
         else:
             from .solve import solve
 

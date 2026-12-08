@@ -18,6 +18,7 @@ arm:
   flange_drift_deg: 0.15
   feedback_timeout_s: 0.35
   motion_timeout_s: 25
+  pause_timeout_s: 3.0
   poll_s: 0.02
 scene:
   reviewed: false
@@ -38,11 +39,13 @@ scene:
 capture:
   # 连续停稳多久才拍摄。自动和手动共用，单位为秒。
   settle_s: 1.0
-  interval_s: 0.65
+  # 自动走点时累计运动多少秒触发一次停车拍摄。
+  interval_s: 3.0
+  # 一次停车拍多张、手动连拍和主视角静态采集的帧间隔。
+  frame_interval_s: 0.65
   frames_per_waypoint: 2
-  # 默认在配置点拍摄。段间比例按六关节角插值，从 0 到 1。
-  at_waypoints: true
-  between_waypoints: []
+  # 可额外在所有配置点拍摄。
+  at_waypoints: false
   # 手动按 Enter 后，除停稳时间外允许等待静止的时间。
   manual_timeout_s: 10.0
   front_frames: 12
@@ -71,5 +74,5 @@ board:
   marker_length_m: 0.015
   cell_length_m: 0.019
   dictionary: DICT_6X6_250
-  id_map: config/board_id_map.json
-waypoints: config/waypoints.yaml
+  id_map: config/boards/aruco_id_map.json
+waypoints: config/local/routes/wrist.yaml

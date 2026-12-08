@@ -29,6 +29,15 @@ class RightArm:
             channel=cfg["channel"], interface="socketcan", bitrate=cfg["bitrate"],
         )
         self.robot = AgxArmFactory.create_arm(config)
+        if not read_only:
+            # 工位 SDK 暂无公开的普通轨迹暂停方法，复用其官方指令类和发送路径。
+            from pyAgxArm.protocols.can_protocol.msgs.piper.default.transmit.arm_motion_ctrl import (
+                ArmMsgMotionCtrl,
+            )
+
+            if not callable(getattr(self.robot, "_send_msg", None)):
+                raise RuntimeError("当前 pyAgxArm 缺少 Piper X 轨迹控制发送接口")
+            self._trajectory_message = ArmMsgMotionCtrl
         self.command_sent = False
         self.limits = np.asarray(cfg["limits_deg"])
         self.stamps = {}
@@ -149,14 +158,15 @@ class RightArm:
             or np.max(np.abs(q - target)) > self.cfg["arrival_deg"]
         ):
             return False
-        # 手动示教没有程序下发的目标，以实测关节和法兰的漂移判断静止。
+        # 暂停和手动示教时，用实测关节及法兰的漂移判断静止。
         return (np.max(np.abs(q - q0)) <= self.cfg["stationary_deg"]
                 and np.linalg.norm(pose[:3] - pose0[:3]) * 1000 <= self.cfg["flange_drift_mm"]
                 and angle <= self.cfg["flange_drift_deg"])
 
-    def move_and_settle(self, scene, name, target, settle_s):
+    def move_timed(self, scene, stop, *, remaining, interval, settle_s, on_capture):
         if self.read_only:
             raise RuntimeError("手动拍摄连接只允许读反馈")
+        name, target = stop.name, stop.joints_deg
         start, pose, stopped = self.feedback()
         if not stopped:
             raise RuntimeError("上一动作尚未停止")
@@ -167,8 +177,54 @@ class RightArm:
             raise RuntimeError("预检期间起始位姿发生变化")
         self.command_sent = True
         self.robot.move_j(np.deg2rad(target).tolist())
-        return self.wait_stable(settle_s, self.cfg["motion_timeout_s"], target=target, check=scene.check,
-                                name=name)
+
+        active_after = time.monotonic()
+        deadline = active_after + self.cfg["motion_timeout_s"]
+        movement_start = None
+        while time.monotonic() < deadline:
+            sample = self.feedback()
+            scene.check(sample[0])
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if movement_start is None and not self.still(checked, sample):
+                movement_start = active_after
+            elapsed = 0.0 if movement_start is None else now - movement_start
+
+            if sample[2] and np.max(np.abs(sample[0] - target)) <= self.cfg["arrival_deg"]:
+                due = elapsed >= remaining
+                take_photo = due or stop.capture
+                settled = self.wait_stable(settle_s if take_photo else 0.0, deadline - now,
+                                           target=target, check=scene.check, name=name)
+                if take_photo:
+                    on_capture(name, settled, target, "timer" if due else "waypoint")
+                    return interval
+                return remaining - elapsed
+
+            if elapsed >= remaining:
+                logging.info("累计运动达到 %.2f 秒，暂停前往 %s 的轨迹", interval, name)
+                self._set_track_control(0x01)
+                settled = self.wait_stable(settle_s, self.cfg.get("pause_timeout_s", 3.0),
+                                           check=scene.check, name=f"{name} 途中停车")
+                on_capture(name, settled, None, "timer")
+                checked = self.feedback()
+                scene.check(checked[0])
+                if not self.still(settled, checked):
+                    raise RuntimeError(f"{name} 恢复运动前位姿发生变化")
+                self._set_track_control(0x02)
+                active_after = time.monotonic()
+                # 用户配置的停稳和拍照只延后恢复，不占本段运动超时或下一轮间隔。
+                deadline += active_after - now
+                movement_start = None
+                remaining = interval
+            else:
+                active_after = now
+            time.sleep(self.cfg["poll_s"])
+        raise SettleTimeout(f"{name} 运动或恢复超时")
+
+    def _set_track_control(self, command):
+        # track_ctrl 只暂停／恢复普通轨迹，急停独立用于故障退出。
+        self.robot._send_msg(self._trajectory_message(track_ctrl=command))
 
     def wait_stable(self, settle_s, timeout_s, *, target=None, check=None, name="手动位姿"):
         reference = None
