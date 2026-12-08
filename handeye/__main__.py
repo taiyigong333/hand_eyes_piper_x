@@ -10,6 +10,66 @@ def _stop_collection(signum, _frame):
     raise KeyboardInterrupt(signal.Signals(signum).name)
 
 
+def _collect_stage(config, mode, *, manual=False, wrist_run=None, capture_only=False):
+    from .acquire import collect
+
+    if not capture_only:
+        from .solve import solve
+
+        if mode == "front":
+            from .board import load_board
+            from .solve import load_wrist_reference
+
+            load_wrist_reference(wrist_run, load_board(config["board"]))
+
+    run = collect(config, mode, manual=manual)
+    print(run, flush=True)
+    if capture_only:
+        return run, True
+    # 采集函数返回时已释放设备，求解只读取本次保存的数据。
+    logging.info("采集完成，开始求解 %s", run)
+    accepted = solve(run, config["solver"], wrist_run=wrist_run)
+    if accepted:
+        logging.info("标定通过验收，结果已保存到 %s", run / "result.json")
+    else:
+        logging.error("标定未通过验收，详见 %s", run / "result.json")
+    return run, accepted
+
+
+def _collect_joint(config, *, manual):
+    from .acquire import new_run_directory
+    from .camera import profiles
+    from .storage import read_json, write_json
+
+    # 先确认固定视角档位，避免腕部采完才发现配置的 D435i 不可用。
+    front_camera = config["cameras"]["front"]
+    selected = (front_camera["width"], front_camera["height"], front_camera["fps"])
+    if selected not in (available := profiles(front_camera)):
+        raise ValueError(f"D435i 指定彩色流 {selected} 不可用：{available}")
+    root = new_run_directory(config["capture"]["output_root"], "joint")
+    config = {**config, "capture": {**config["capture"], "output_root": str(root)}}
+    logging.info("联合标定目录 %s", root)
+    wrist_run, accepted = _collect_stage(config, "wrist", manual=manual)
+    report = {"mode": "joint", "accepted": False, "unit_translation": "m",
+              "wrist_result": str(wrist_run.relative_to(root) / "result.json"), "transforms": {}}
+    if accepted:
+        try:
+            input("保持标定板和 D435i 原位。确认机械臂未遮挡标定板，按 Enter 开始固定视角采集 > ")
+        except EOFError:
+            raise RuntimeError("固定视角采集等待现场确认，请在交互终端中运行") from None
+        front_run, accepted = _collect_stage(config, "front", wrist_run=wrist_run)
+        report["front_result"] = str(front_run.relative_to(root) / "result.json")
+        if accepted:
+            report["accepted"] = True
+            report["transforms"] = {
+                **read_json(wrist_run / "result.json")["transforms"],
+                **read_json(front_run / "result.json")["transforms"],
+            }
+    write_json(root / "result.json", report)
+    logging.info("联合标定结果 %s", root / "result.json")
+    return 0 if accepted else 2
+
+
 def main():
     parser = argparse.ArgumentParser(description="Piper X 右腕 D405 与主视角 D435i 手眼标定")
     parser.add_argument("--config", default="config/calibration.yaml", help="标定配置文件")
@@ -21,7 +81,8 @@ def main():
         ("collect", "采集完成后自动求解，结果写入本次采集目录"),
     ):
         command = commands.add_parser(name, help=help_text)
-        command.add_argument("mode", choices=("wrist",) if name == "check" else ("wrist", "front"))
+        choices = {"check": ("wrist",), "collect": ("wrist", "front", "joint")}
+        command.add_argument("mode", choices=choices.get(name, ("wrist", "front")))
         if name == "preview":
             command.add_argument("image", help="保存为 PNG 的路径")
         elif name == "collect":
@@ -37,8 +98,10 @@ def main():
     solver.add_argument("--wrist-run", help="主视角间接标定使用的已验收右腕采集目录")
     args = parser.parse_args()
     if args.command == "collect":
-        if args.manual and args.mode != "wrist":
-            parser.error("--manual 仅支持右腕 D405 采集")
+        if args.manual and args.mode == "front":
+            parser.error("--manual 用于单独腕部或联合流程的腕部阶段")
+        if args.mode == "joint" and args.capture_only:
+            parser.error("联合流程需要自动求解，请移除 --capture-only")
         if args.wrist_run is not None and (args.mode != "front" or args.capture_only):
             parser.error("--wrist-run 仅用于需要自动求解的主视角采集")
         if args.mode == "front" and not args.capture_only and args.wrist_run is None:
@@ -99,29 +162,13 @@ def main():
             print(f"{len(route)} 个运动目标通过几何检查，实测起点将在采集前检查")
             print(f"自动采集每累计运动 {config['capture']['interval_s']:g} 秒触发一次停车拍摄")
         elif args.command == "collect":
-            if not args.capture_only:
-                from .solve import solve
-
-                if args.mode == "front":
-                    from .board import load_board
-                    from .solve import load_wrist_reference
-
-                    load_wrist_reference(args.wrist_run, load_board(config["board"]))
-
-            from .acquire import collect
-
             signal.signal(signal.SIGTERM, _stop_collection)
             signal.signal(signal.SIGHUP, _stop_collection)
-            run = collect(config, args.mode, manual=args.manual)
-            print(run, flush=True)
-            if not args.capture_only:
-                # 采集函数返回时已释放相机和机械臂，求解只读取已保存的数据。
-                logging.info("采集完成，开始求解 %s", run)
-                accepted = solve(run, config["solver"], wrist_run=args.wrist_run)
-                if not accepted:
-                    logging.error("标定未通过验收，详见 %s", run / "result.json")
-                    return 2
-                logging.info("标定通过验收，结果已保存到 %s", run / "result.json")
+            if args.mode == "joint":
+                return _collect_joint(config, manual=args.manual)
+            _, accepted = _collect_stage(config, args.mode, manual=args.manual, wrist_run=args.wrist_run,
+                                         capture_only=args.capture_only)
+            return 0 if accepted else 2
         elif args.command == "record-waypoint":
             from .acquire import record_waypoint
 

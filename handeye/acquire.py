@@ -16,7 +16,7 @@ from .camera import ColorCamera
 from .geometry import Scene
 from .settings import (
     check_capture_settings, check_motion_settings, check_wrist_settings, frame_interval, load_yaml,
-    waypoint_path, wrist_route,
+    waypoint_path, wrist_route, wrist_target,
 )
 from .storage import write_json, write_yaml
 
@@ -127,10 +127,15 @@ def _warmup(camera, settings, poll):
     camera.next(settings["frame_timeout_s"], lambda: None, poll)
 
 
-def _start_run(config, camera, board_config, mode, route=None):
+def new_run_directory(output_root, mode):
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    run = Path(config["capture"]["output_root"]) / f"{stamp}_{mode}"
+    run = Path(output_root) / f"{stamp}_{mode}"
     run.mkdir(parents=True)
+    return run
+
+
+def _start_run(config, camera, board_config, mode, route=None):
+    run = new_run_directory(config["capture"]["output_root"], mode)
     record = {
         "schema": 1, "mode": mode, "camera": camera.intrinsics, "board": board_config,
         "capture": config["capture"],
@@ -209,6 +214,8 @@ def _wrist_frames(arm, camera, config, settled, ready_at, name, *, target=None, 
 def _capture_wrist(arm, scene, camera, board, route, run, config):
     settings = config["capture"]
     poses = []
+    usable_points = set()
+    target_views = wrist_target(settings)
     ready_at = 0.0
     capture_index = 0
 
@@ -225,17 +232,22 @@ def _capture_wrist(arm, scene, camera, board, route, run, config):
             accepted += _save_frame(run, filename, image, board, config["solver"], {
                 **details, "point_index": point_index, "point": name, "capture_trigger": trigger,
             })
-        logging.info("前往 %s 的第 %d 次采集初检通过 %d/%d 帧", name, capture_index, accepted,
-                     settings["frames_per_waypoint"])
+        if accepted:
+            usable_points.add(point_index)
+        logging.info("前往 %s 的第 %d 次采集初检通过 %d/%d 帧，腕部进度 %d/%d",
+                     name, capture_index, accepted, settings["frames_per_waypoint"],
+                     len(usable_points), target_views)
 
     interval = settings["interval_s"]
     remaining = interval
     for index, stop in enumerate(route, start=1):
         logging.info("前往点位 %d/%d %s", index, len(route), stop.name)
+        # 达到拍摄目标后，仍按预检路线走到原定终点。
         remaining = arm.move_timed(scene, stop, remaining=remaining, interval=interval,
-                                   settle_s=settings["settle_s"], on_capture=on_capture)
-    if not poses:
-        logging.warning("路线完成时尚未达到拍摄间隔 %.2f 秒，采集到 0 个点", interval)
+                                   settle_s=settings["settle_s"], on_capture=on_capture,
+                                   capture_needed=lambda: len(usable_points) < target_views)
+    if len(usable_points) < target_views:
+        logging.warning("路线已结束，腕部初检通过 %d/%d 个不同姿态", len(usable_points), target_views)
     return len(poses)
 
 
@@ -243,10 +255,13 @@ def _capture_manual(arm, scene, camera, board, run, config, timeout):
     settings = config["capture"]
     check = scene.check if scene is not None else None
     poses = []
+    usable_points = set()
+    target_views = wrist_target(settings)
     attempt = 0
     ready_at = 0.0
-    print("用工位示教工具将右臂摆到目标位置。按 Enter 采集，输入 q 结束。", flush=True)
-    while True:
+    print(f"每次摆好按 Enter 拍摄，达到 {target_views} 个初检通过的不同姿态后自动结束。"
+          "输入 q 可提前结束。", flush=True)
+    while len(usable_points) < target_views:
         try:
             action = input("Enter 拍摄 / q 结束 > ").strip().lower()
         except EOFError:
@@ -277,8 +292,10 @@ def _capture_manual(arm, scene, camera, board, run, config, timeout):
             accepted += _save_frame(run, filename, image, board, config["solver"], {
                 **details, "point_index": idx, "point": f"manual_{idx:04d}",
             })
-        logging.info("手动点 %d 初检通过 %d/%d 帧，已记录 %d 个不同姿态",
-                     idx, accepted, len(frames), len(poses))
+        if accepted:
+            usable_points.add(idx)
+        logging.info("手动点 %d 初检通过 %d/%d 帧，腕部进度 %d/%d",
+                     idx, accepted, len(frames), len(usable_points), target_views)
     return len(poses)
 
 

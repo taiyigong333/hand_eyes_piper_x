@@ -75,6 +75,13 @@ def frame_interval(capture):
     return capture["frame_interval_s"] if "frame_interval_s" in capture else capture["interval_s"]
 
 
+def wrist_target(capture):
+    target = capture.get("wrist_target_views", 30)
+    if type(target) is not int or target < 1:
+        raise ValueError("wrist_target_views 须为正整数")
+    return target
+
+
 def check_capture_settings(capture):
     for key in ("frame_timeout_s", "warmup_s", "camera_poll_s"):
         if not np.isfinite(capture[key]) or capture[key] <= 0:
@@ -87,6 +94,7 @@ def check_capture_settings(capture):
 def check_wrist_settings(cfg):
     arm, capture = cfg["arm"], cfg["capture"]
     check_capture_settings(capture)
+    wrist_target(capture)
     joint_limits(arm)
     for section, keys in (
         (arm, ("arrival_deg", "stationary_deg", "flange_drift_mm",

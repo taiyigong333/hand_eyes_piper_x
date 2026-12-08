@@ -163,7 +163,7 @@ class RightArm:
                 and np.linalg.norm(pose[:3] - pose0[:3]) * 1000 <= self.cfg["flange_drift_mm"]
                 and angle <= self.cfg["flange_drift_deg"])
 
-    def move_timed(self, scene, stop, *, remaining, interval, settle_s, on_capture):
+    def move_timed(self, scene, stop, *, remaining, interval, settle_s, on_capture, capture_needed=None):
         if self.read_only:
             raise RuntimeError("手动拍摄连接只允许读反馈")
         name, target = stop.name, stop.joints_deg
@@ -191,17 +191,18 @@ class RightArm:
                 movement_start = active_after
             elapsed = 0.0 if movement_start is None else now - movement_start
 
+            capture_enabled = capture_needed is None or capture_needed()
             if sample[2] and np.max(np.abs(sample[0] - target)) <= self.cfg["arrival_deg"]:
                 due = elapsed >= remaining
-                take_photo = due or stop.capture
+                take_photo = capture_enabled and (due or stop.capture)
                 settled = self.wait_stable(settle_s if take_photo else 0.0, deadline - now,
                                            target=target, check=scene.check, name=name)
                 if take_photo:
                     on_capture(name, settled, target, "timer" if due else "waypoint")
                     return interval
-                return remaining - elapsed
+                return remaining - elapsed if capture_enabled else remaining
 
-            if elapsed >= remaining:
+            if capture_enabled and elapsed >= remaining:
                 logging.info("累计运动达到 %.2f 秒，暂停前往 %s 的轨迹", interval, name)
                 self._set_track_control(0x01)
                 settled = self.wait_stable(settle_s, self.cfg.get("pause_timeout_s", 3.0),

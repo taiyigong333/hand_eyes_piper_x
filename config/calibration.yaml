@@ -43,12 +43,14 @@ capture:
   interval_s: 3.0
   # 一次停车拍多张、手动连拍和主视角静态采集的帧间隔。
   frame_interval_s: 0.65
-  frames_per_waypoint: 2
+  frames_per_waypoint: 1
+  # 腕部按不同姿态计数，重拍同一姿态不会增加进度。
+  wrist_target_views: 30
   # 可额外在所有配置点拍摄。
   at_waypoints: false
   # 手动按 Enter 后，除停稳时间外允许等待静止的时间。
   manual_timeout_s: 10.0
-  front_frames: 12
+  front_frames: 30
   camera_poll_s: 0.02
   frame_timeout_s: 5.0
   warmup_s: 2.0

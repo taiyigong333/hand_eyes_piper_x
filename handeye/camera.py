@@ -5,11 +5,14 @@ import numpy as np
 
 def _device(rs, config):
     devices = list(rs.context().query_devices())
-    serials = [d.get_info(rs.camera_info.serial_number) for d in devices]
-    for device, serial in zip(devices, serials):
-        if serial == config["serial"] and config["model"] in device.get_info(rs.camera_info.name):
+    detected = []
+    for device in devices:
+        serial = device.get_info(rs.camera_info.serial_number)
+        name = device.get_info(rs.camera_info.name)
+        if serial == str(config["serial"]) and config["model"].casefold() in name.casefold():
             return device
-    raise RuntimeError(f"缺少指定相机 {config['model']} {config['serial']}，当前序列号：{serials}")
+        detected.append(f"{name} ({serial})")
+    raise RuntimeError(f"缺少指定相机 {config['model']} {config['serial']}，已发现：{detected}")
 
 
 def profiles(config):
@@ -40,13 +43,13 @@ class ColorCamera:
         if selected not in available:
             raise RuntimeError(f"指定彩色流 {selected} 不可用：{available}")
         request = rs.config()
-        request.enable_device(cfg["serial"])
+        request.enable_device(str(cfg["serial"]))
         request.enable_stream(rs.stream.color, *selected[:2], rs.format.bgr8, selected[2])
         active = self.pipeline.start(request)
         try:
             profile = active.get_stream(rs.stream.color).as_video_stream_profile()
             actual = active.get_device().get_info(rs.camera_info.serial_number)
-            if actual != cfg["serial"] or (profile.width(), profile.height(), profile.fps()) != selected:
+            if actual != str(cfg["serial"]) or (profile.width(), profile.height(), profile.fps()) != selected:
                 raise RuntimeError("实际启动的序列号或分辨率与配置不符")
             intr = profile.get_intrinsics()
             model = str(intr.model).rsplit(".", 1)[-1]
@@ -55,7 +58,7 @@ class ColorCamera:
             coeffs = list(intr.coeffs)
             if model == "none":
                 coeffs = [0.0] * 5
-            if model in ("modified_brown_conrady", "inverse_brown_conrady") and any(coeffs):
+            if model == "modified_brown_conrady" and any(coeffs):
                 raise ValueError(f"OpenCV 的投影模型与 {model} 不等价，需要此模式下的 Brown–Conrady 内参")
             self.intrinsics = {
                 **cfg, "matrix": [[intr.fx, 0, intr.ppx], [0, intr.fy, intr.ppy], [0, 0, 1]],

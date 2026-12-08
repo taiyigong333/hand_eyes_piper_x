@@ -65,8 +65,25 @@ def _pnp(points, pixels, k, dist):
     return min(candidates, key=lambda candidate: candidate[0])
 
 
-def _load_views(run, session, options, k, dist):
+def _inverse_brown_intrinsics(camera, k, dist):
+    if camera.get("realsense_model") != "inverse_brown_conrady" or not np.any(dist):
+        return None
+    import pyrealsense2 as rs
+
+    intr = rs.intrinsics()
+    intr.width, intr.height = camera["width"], camera["height"]
+    intr.fx, intr.fy = float(k[0, 0]), float(k[1, 1])
+    intr.ppx, intr.ppy = float(k[0, 2]), float(k[1, 2])
+    intr.coeffs = dist.ravel().tolist()
+    intr.model = rs.distortion.inverse_brown_conrady
+    return intr
+
+
+def _load_views(run, session, options, k, dist, *, inverse_brown=None):
     board = Board(session["board"])
+    if inverse_brown is not None:
+        from pyrealsense2 import rs2_deproject_pixel_to_point
+
     best = {}
     rejected = []
     for sidecar in sorted(run.glob("[0-9]*.json")):
@@ -82,6 +99,11 @@ def _load_views(run, session, options, k, dist):
             points, pixels, markers, area = board.detect(image)
             if markers < options["min_markers"] or area < options["min_image_hull_fraction"]:
                 raise ValueError(f"可用标记数 {markers} 或图像覆盖率 {area:.2%} 不足")
+            if inverse_brown is not None:
+                # 在同一相机坐标系中将原图角点投到理想针孔像面，原始 PNG 和内参保持原样。
+                rays = np.array([rs2_deproject_pixel_to_point(inverse_brown, p, 1.0)
+                                 for p in pixels.tolist()])
+                pixels = rays[:, :2] @ k[:2, :2].T + k[:2, 2]
             score, pose = _pnp(points, pixels, k, dist)
             if score > options["max_pnp_rmse_px"]:
                 raise ValueError(f"单帧 PnP 重投影 RMSE {score:.2f} px")
@@ -205,7 +227,12 @@ def solve(run, options, *, wrist_run=None):
         raise ValueError("--wrist-run 仅用于 D435i 间接标定")
     camera = session["camera"]
     k, dist = np.asarray(camera["matrix"], dtype=float), np.asarray(camera["distortion"], dtype=float)
-    views, rejected = _load_views(run, session, options, k, dist)
+    inverse_brown = _inverse_brown_intrinsics(camera, k, dist)
+    if inverse_brown is not None:
+        if options["refine_intrinsics"]:
+            raise ValueError("Inverse Brown–Conrady 彩色流使用出厂内参，请关闭 solver.refine_intrinsics")
+        dist = np.zeros(5)
+    views, rejected = _load_views(run, session, options, k, dist, inverse_brown=inverse_brown)
     stride = options["held_out_every"]
     minimum = options["min_views"]
     if type(stride) is not int or stride < 3 or type(minimum) is not int or minimum < 8:
@@ -241,11 +268,15 @@ def solve(run, options, *, wrist_run=None):
     report = {
         "mode": session["mode"], "accepted": passed, "unit_translation": "m",
         "transforms": {key: matrix.tolist() for key, matrix in transforms.items()},
-        "camera": {**camera, "matrix": k.tolist(), "distortion": dist.ravel().tolist()},
+        "camera": camera if inverse_brown is not None else {
+            **camera, "matrix": k.tolist(), "distortion": dist.ravel().tolist(),
+        },
         "excitation": excitation, "train_initialization": method, "final_initialization": final_method,
         "train": training, "held_out": validation, "rejected_frames": rejected,
         "held_out_worst_rmse_px": worst, "held_out_threshold_px": options["max_held_out_rmse_px"],
     }
+    if inverse_brown is not None:
+        report["reprojection_space"] = "rectified_pixels"
     write_json(run / "result.json", report)
     logging.info("留出集最差 RMSE %.3f px，结果 %s", worst, run / "result.json")
     return passed
@@ -289,7 +320,10 @@ def _solve_front(run, session, options, wrist_run):
     wrist_session, wrist_result, base_board = load_wrist_reference(wrist_run, session["board"])
     camera = session["camera"]
     k, dist = np.asarray(camera["matrix"], dtype=float), np.asarray(camera["distortion"], dtype=float)
-    views, rejected = _load_views(run, session, options, k, dist)
+    inverse_brown = _inverse_brown_intrinsics(camera, k, dist)
+    if inverse_brown is not None:
+        dist = np.zeros(5)
+    views, rejected = _load_views(run, session, options, k, dist, inverse_brown=inverse_brown)
     count = options["min_front_frames"]
     stride = options["held_out_every"]
     if type(count) is not int or count < 6 or type(stride) is not int or stride < 3:
@@ -321,7 +355,7 @@ def _solve_front(run, session, options, wrist_run):
             "T_cam_front_board": camera_board.tolist(),
             "T_base_board": base_board.tolist(),
         }
-    write_json(run / "result.json", {
+    report = {
         "mode": "front", "method": "fixed_board_via_wrist", "accepted": passed,
         "unit_translation": "m", "transforms": transforms, "camera": camera,
         "wrist_reference": {
@@ -330,6 +364,9 @@ def _solve_front(run, session, options, wrist_run):
         },
         "train": training, "held_out": validation, "rejected_frames": rejected,
         "held_out_worst_rmse_px": worst, "held_out_threshold_px": options["max_held_out_rmse_px"],
-    })
+    }
+    if inverse_brown is not None:
+        report["reprojection_space"] = "rectified_pixels"
+    write_json(run / "result.json", report)
     logging.info("D435i 静态板留出帧最差 RMSE %.3f px，结果 %s", worst, run / "result.json")
     return passed
